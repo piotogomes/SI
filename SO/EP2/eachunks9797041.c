@@ -1,14 +1,13 @@
-#define _GNU_SOURCE /* [MUDANCA 1] necessario p/ ftruncate com -std=c11 */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <stdbool.h>
 #include <pthread.h>
 #include <string.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/sysinfo.h> /* get_nprocs */
+#include <sys/sysinfo.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -44,29 +43,27 @@ typedef struct
 {
     uint32_t tamanho_mem;
     uint32_t mem_livre;
-    int nBlocos;
-    int maxBlocos; /* [MUDANCA 2] tamanho do vetor vecBlocos */
+    int n_blocos;
+    int max_blocos;
 
-    Bloco **vecBlocos;
-    BlocoLivre *inicioLivres;
+    Bloco **vec_blocos;
+    BlocoLivre *inicio_livres;
 } Memoria;
 
 void inicializarMemoria(Memoria *m)
 {
-    /* [MUDANCA 2] /4 em vez de /16: os blocos podem ter menos de 16 bytes
-       (ex.: total 13), entao /16 podia estourar o vetor. calloc ja zera. */
-    int maxBlocos = (m->tamanho_mem / 4) + 16 + m->maxBlocos; /* + maior id da imagem */
-    m->maxBlocos = maxBlocos;
-    m->vecBlocos = (Bloco **)calloc(maxBlocos, sizeof(Bloco *));
-    m->nBlocos = 0;
+    int max_blocos = (m->tamanho_mem / 4) + 16 + m->max_blocos;
+    m->max_blocos = max_blocos;
+    m->vec_blocos = (Bloco **)calloc(max_blocos, sizeof(Bloco *));
+    m->n_blocos = 0;
     m->mem_livre = m->tamanho_mem;
-    m->inicioLivres = NULL;
+    m->inicio_livres = NULL;
 }
 int encontrar_menor_id_livre(Memoria *mem)
 {
-    for (int id = 1; id < mem->maxBlocos; id++)
+    for (int id = 1; id < mem->max_blocos; id++)
     {
-        if (mem->vecBlocos[id] == NULL)
+        if (mem->vec_blocos[id] == NULL)
         {
             return id;
         }
@@ -74,8 +71,6 @@ int encontrar_menor_id_livre(Memoria *mem)
     return -1;
 }
 
-/* [MUDANCA 3] lista de livres ordenada por (tamanho, endereco):
-   o desempate pelo MENOR ENDERECO era o que faltava. */
 static int livre_vem_antes(BlocoLivre *a, BlocoLivre *b)
 {
     return a->tamanho < b->tamanho || (a->tamanho == b->tamanho && a->end < b->end);
@@ -84,24 +79,24 @@ static int livre_vem_antes(BlocoLivre *a, BlocoLivre *b)
 void inserir_bloco_livre_ordenado(Memoria *mem, BlocoLivre *novo)
 {
 
-    if (mem->inicioLivres == NULL)
+    if (mem->inicio_livres == NULL)
     {
-        mem->inicioLivres = novo;
+        mem->inicio_livres = novo;
         novo->prox = NULL;
         novo->ant = NULL;
         return;
     }
 
-    if (livre_vem_antes(novo, mem->inicioLivres))
+    if (livre_vem_antes(novo, mem->inicio_livres))
     {
-        novo->prox = mem->inicioLivres;
+        novo->prox = mem->inicio_livres;
         novo->ant = NULL;
-        mem->inicioLivres->ant = novo;
-        mem->inicioLivres = novo;
+        mem->inicio_livres->ant = novo;
+        mem->inicio_livres = novo;
         return;
     }
 
-    BlocoLivre *atual = mem->inicioLivres;
+    BlocoLivre *atual = mem->inicio_livres;
     while (atual->prox != NULL && livre_vem_antes(atual->prox, novo))
     {
         atual = atual->prox;
@@ -122,13 +117,11 @@ static void desligar_livre(Memoria *mem, BlocoLivre *l)
     if (l->ant != NULL)
         l->ant->prox = l->prox;
     else
-        mem->inicioLivres = l->prox;
+        mem->inicio_livres = l->prox;
     if (l->prox != NULL)
         l->prox->ant = l->ant;
 }
 
-/* [MUDANCA 4] blocos ordenados por endereco (o arquivo de imagem exige
-   essa ordem; o defrag tambem usa). Substitui o "for i <= nBlocos". */
 static int compararPorEnd(const void *a, const void *b)
 {
     const Bloco *x = *(const Bloco **)a;
@@ -142,37 +135,30 @@ static int compararPorEnd(const void *a, const void *b)
 
 static Bloco **obterBlocosOrdenados(Memoria *mem, int *qtd)
 {
-    Bloco **ord = (Bloco **)malloc(sizeof(Bloco *) * (mem->maxBlocos));
+    Bloco **ord = (Bloco **)malloc(sizeof(Bloco *) * (mem->max_blocos));
     int n = 0;
-    for (int i = 0; i < mem->maxBlocos; i++)
-        if (mem->vecBlocos[i] != NULL)
-            ord[n++] = mem->vecBlocos[i];
+    for (int i = 0; i < mem->max_blocos; i++)
+        if (mem->vec_blocos[i] != NULL)
+            ord[n++] = mem->vec_blocos[i];
     qsort(ord, n, sizeof(Bloco *), compararPorEnd);
     *qtd = n;
     return ord;
 }
 
-/* [MUDANCA 14] printStats para debug (so e chamado se compilar com -DDEBUG) */
 void printStats(Memoria *mem)
 {
     printf("total:%u, memlivre:%u\n", mem->tamanho_mem, mem->mem_livre);
-    for (int i = 0; i < mem->maxBlocos; i++)
+    for (int i = 0; i < mem->max_blocos; i++)
     {
-        Bloco *p = mem->vecBlocos[i];
+        Bloco *p = mem->vec_blocos[i];
         if (p)
         {
             printf("end: %u, id: %u, tamtotal: %u, tam cont: %u pos: %d\n",
                    p->end, p->id, p->tamanho_total, p->tamanho_conteudo, i);
-            // printf("conteudo: ");
-            // for (uint32_t o = 0; o < p->tamanho_conteudo; o++)
-            // {
-            //     printf("%02X ", *(p->conteudo + o));
-            // }
-            // printf("\n");
         }
     }
     printf("---------------livres---------------\n");
-    BlocoLivre *b = mem->inicioLivres;
+    BlocoLivre *b = mem->inicio_livres;
     while (b)
     {
         printf("end: %u, tam: %u,\n", b->end, b->tamanho);
@@ -188,8 +174,6 @@ void salvarImg(char *arq, Memoria *mem)
     int count = 0;
     Bloco **ord = obterBlocosOrdenados(mem, &count);
 
-    /* [MUDANCA 5] omite os zeros finais do conteudo (exigencia 1) e calcula
-       o tamanho REAL do arquivo (cabecalho + conteudo de cada bloco). */
     size_t tamanho_arquivo = sizeof(uint32_t);
     for (int i = 0; i < count; i++)
     {
@@ -248,8 +232,6 @@ void salvarImg(char *arq, Memoria *mem)
     free(ord);
 }
 
-/* [MUDANCA 13] threads so em carregarImg: a copia dos conteudos dos blocos
-   (mmap da imagem -> malloc de cada bloco) e dividida em fatias entre as threads. */
 typedef struct
 {
     Bloco **bl;
@@ -271,34 +253,34 @@ void *copia_thread(void *arg)
 
 void copiar_paralelo(Bloco **bl, uint8_t **src, int n, int threads)
 {
-    int T = threads;
-    if (T <= 0) /* 0 = o programa decide */
+    int num_threads = threads;
+    if (num_threads <= 0)
     {
-        T = get_nprocs();
-        if (T < 1)
-            T = 1;
-        int util = n / 4096; /* trabalho minimo por thread */
+        num_threads = get_nprocs();
+        if (num_threads < 1)
+            num_threads = 1;
+        int util = n / 4096;
         if (util < 1)
             util = 1;
-        if (T > util)
-            T = util;
+        if (num_threads > util)
+            num_threads = util;
     }
 
-    pthread_t *th = (pthread_t *)malloc(sizeof(pthread_t) * T);
-    CopiaArgs *args = (CopiaArgs *)malloc(sizeof(CopiaArgs) * T);
-    char *criada = (char *)calloc(T, 1);
+    pthread_t *th = (pthread_t *)malloc(sizeof(pthread_t) * num_threads);
+    CopiaArgs *args = (CopiaArgs *)malloc(sizeof(CopiaArgs) * num_threads);
+    char *criada = (char *)calloc(num_threads, 1);
 
-    for (int t = 0; t < T; t++)
+    for (int t = 0; t < num_threads; t++)
     {
         args[t].bl = bl;
         args[t].src = src;
-        args[t].inicio = (int)(((int64_t)n * t) / T);
-        args[t].fim = (int)(((int64_t)n * (t + 1)) / T);
+        args[t].inicio = (int)(((int64_t)n * t) / num_threads);
+        args[t].fim = (int)(((int64_t)n * (t + 1)) / num_threads);
         criada[t] = (pthread_create(&th[t], NULL, copia_thread, &args[t]) == 0);
         if (!criada[t])
-            copia_thread(&args[t]); /* se falhar, copia na propria main */
+            copia_thread(&args[t]);
     }
-    for (int t = 0; t < T; t++)
+    for (int t = 0; t < num_threads; t++)
         if (criada[t])
             pthread_join(th[t], NULL);
 
@@ -320,10 +302,8 @@ void carregarImg(char *arq, Memoria *mem, int threads)
     fstat(fd, &sb);
     size_t tamanho_arquivo = sb.st_size;
     uint8_t *data = mmap(NULL, tamanho_arquivo, PROT_READ, MAP_PRIVATE, fd, 0);
-    memcpy(&mem->tamanho_mem, data, 4); // primeiro ponteiro
+    memcpy(&mem->tamanho_mem, data, 4);
 
-    /* [MUDANCA 2b] pre-varredura: descobre o maior id da imagem (ids podem ser
-       esparsos), para que vecBlocos sempre comporte todos os ids */
     uint32_t maior_id = 0;
     for (size_t o = sizeof(uint32_t); o + sizeof(Header) <= tamanho_arquivo;)
     {
@@ -335,18 +315,18 @@ void carregarImg(char *arq, Memoria *mem, int threads)
             maior_id = hh.id;
         o += sizeof(Header) + hh.tamanho_conteudo;
     }
-    mem->maxBlocos = (int)maior_id;
+    mem->max_blocos = (int)maior_id;
     inicializarMemoria(mem);
-    Bloco **bl = (Bloco **)malloc(sizeof(Bloco *) * mem->maxBlocos);
-    uint8_t **src = (uint8_t **)malloc(sizeof(uint8_t *) * mem->maxBlocos);
-    int nCopias = 0;
+    Bloco **bl = (Bloco **)malloc(sizeof(Bloco *) * mem->max_blocos);
+    uint8_t **src = (uint8_t **)malloc(sizeof(uint8_t *) * mem->max_blocos);
+    int n_copias = 0;
     size_t offset = sizeof(uint32_t);
 
     uint32_t endereco_esperado = 0;
 
     while (offset < tamanho_arquivo)
     {
-        Header hdr; /* memcpy: evita ponteiro desalinhado */
+        Header hdr;
         memcpy(&hdr, data + offset, sizeof(Header));
         Header *h = &hdr;
         if (h->tamanho_total == 0)
@@ -373,15 +353,15 @@ void carregarImg(char *arq, Memoria *mem, int threads)
         b->tamanho_conteudo = h->tamanho_conteudo;
         b->conteudo = malloc(b->tamanho_conteudo);
 
-        mem->vecBlocos[b->id] = b;
+        mem->vec_blocos[b->id] = b;
 
-        bl[nCopias] = b; /* a copia do conteudo e feita depois, em paralelo */
-        src[nCopias] = data + offset + sizeof(Header);
-        nCopias++;
+        bl[n_copias] = b;
+        src[n_copias] = data + offset + sizeof(Header);
+        n_copias++;
         mem->mem_livre -= b->tamanho_total;
         endereco_esperado = h->end + h->tamanho_total;
         offset += sizeof(Header) + h->tamanho_conteudo;
-        mem->nBlocos++;
+        mem->n_blocos++;
     }
 
     if (endereco_esperado < mem->tamanho_mem)
@@ -397,7 +377,7 @@ void carregarImg(char *arq, Memoria *mem, int threads)
         inserir_bloco_livre_ordenado(mem, livre_final);
     }
 
-    copiar_paralelo(bl, src, nCopias, threads);
+    copiar_paralelo(bl, src, n_copias, threads);
     free(bl);
     free(src);
 
@@ -405,12 +385,10 @@ void carregarImg(char *arq, Memoria *mem, int threads)
     close(fd);
 }
 
-/* [MUDANCA 6] defrag sequencial: ordena por endereco, empilha os blocos
-   no inicio e recria um unico buraco livre no final. Sem threads. */
-Memoria *defrag(Memoria *mem, int nBlocos, int numThreads)
+Memoria *defrag(Memoria *mem, int n_blocos, int num_threads)
 {
-    (void)nBlocos;
-    (void)numThreads;
+    (void)n_blocos;
+    (void)num_threads;
     if (mem == NULL)
         return mem;
 
@@ -424,14 +402,14 @@ Memoria *defrag(Memoria *mem, int nBlocos, int numThreads)
     }
     free(ord);
 
-    BlocoLivre *curr = mem->inicioLivres;
+    BlocoLivre *curr = mem->inicio_livres;
     while (curr != NULL)
     {
         BlocoLivre *temp = curr;
         curr = curr->prox;
         free(temp);
     }
-    mem->inicioLivres = NULL;
+    mem->inicio_livres = NULL;
 
     if (pos < mem->tamanho_mem)
     {
@@ -440,15 +418,14 @@ Memoria *defrag(Memoria *mem, int nBlocos, int numThreads)
         livre_unico->tamanho = mem->tamanho_mem - pos;
         livre_unico->prox = NULL;
         livre_unico->ant = NULL;
-        mem->inicioLivres = livre_unico;
+        mem->inicio_livres = livre_unico;
     }
     return mem;
 }
 
 static BlocoLivre *buscar_livre(Memoria *mem, uint32_t tam)
 {
-    /* lista ordenada por (tamanho, endereco): o primeiro que couber e o Best Fit */
-    BlocoLivre *b = mem->inicioLivres;
+    BlocoLivre *b = mem->inicio_livres;
     while (b != NULL && b->tamanho < tam)
         b = b->prox;
     return b;
@@ -462,7 +439,6 @@ void insertDump(char *arq, Memoria *mem, int threads)
         return;
     }
 
-    /* [MUDANCA 7] formato do dump: <total(4)><conteudo(4)><bytes do conteudo> */
     struct stat sb;
     fstat(fd, &sb);
     size_t tam_arq = (size_t)sb.st_size;
@@ -486,7 +462,6 @@ void insertDump(char *arq, Memoria *mem, int threads)
     if (tamanho_conteudo > tamanho_total)
         tamanho_conteudo = tamanho_total;
 
-    /* sem espaco livre total: falha em silencio, SEM desfragmentar */
     if (tamanho_total == 0 || mem->mem_livre < tamanho_total)
     {
         munmap(data, tam_arq);
@@ -503,10 +478,9 @@ void insertDump(char *arq, Memoria *mem, int threads)
 
     BlocoLivre *b = buscar_livre(mem, tamanho_total);
 
-    /* [MUDANCA 8] defrag compulsoria: ha espaco total mas nao contiguo */
     if (b == NULL)
     {
-        defrag(mem, mem->nBlocos, threads);
+        defrag(mem, mem->n_blocos, threads);
         b = buscar_livre(mem, tamanho_total);
     }
     if (b == NULL)
@@ -528,9 +502,9 @@ void insertDump(char *arq, Memoria *mem, int threads)
     munmap(data, tam_arq);
     close(fd);
 
-    mem->vecBlocos[novo_id] = novo;
+    mem->vec_blocos[novo_id] = novo;
     mem->mem_livre -= tamanho_total;
-    mem->nBlocos++;
+    mem->n_blocos++;
 
     desligar_livre(mem, b);
     if (b->tamanho == tamanho_total)
@@ -550,18 +524,16 @@ void insertDump(char *arq, Memoria *mem, int threads)
 
 int removeBloco(int id, Memoria *mem)
 {
-    if (id <= 0 || id >= mem->maxBlocos)
+    if (id <= 0 || id >= mem->max_blocos)
         return 0;
-    if (mem->vecBlocos[id])
+    if (mem->vec_blocos[id])
     {
-        Bloco *b = mem->vecBlocos[id];
+        Bloco *b = mem->vec_blocos[id];
         mem->mem_livre += b->tamanho_total;
 
-        /* [MUDANCA 9] coalescencia: funde com buracos vizinhos
-           (um que termina onde o bloco comeca, outro que comeca onde ele termina) */
         uint32_t ini = b->end;
         uint32_t tam = b->tamanho_total;
-        BlocoLivre *l = mem->inicioLivres;
+        BlocoLivre *l = mem->inicio_livres;
         while (l != NULL)
         {
             BlocoLivre *prox = l->prox;
@@ -593,19 +565,18 @@ int removeBloco(int id, Memoria *mem)
             free(b->conteudo);
         }
         free(b);
-        mem->vecBlocos[id] = NULL;
+        mem->vec_blocos[id] = NULL;
     }
     return 0;
 }
 
-/* [MUDANCA 10] comando INPUT, que antes nao fazia nada */
 void execInput(int id, unsigned int offset, char *text, Memoria *mem)
 {
-    if (!text || id <= 0 || id >= mem->maxBlocos || !mem->vecBlocos[id])
+    if (!text || id <= 0 || id >= mem->max_blocos || !mem->vec_blocos[id])
     {
         return;
     }
-    Bloco *b = mem->vecBlocos[id];
+    Bloco *b = mem->vec_blocos[id];
     size_t len = strlen(text);
     if (len == 0 || (uint64_t)offset + len > b->tamanho_total)
     {
@@ -618,7 +589,6 @@ void execInput(int id, unsigned int offset, char *text, Memoria *mem)
         uint8_t *novo_ptr = realloc(b->conteudo, fim);
         if (!novo_ptr)
             return;
-        /* bytes entre o conteudo antigo e o offset devem ser 0x00 */
         if (offset > b->tamanho_conteudo)
             memset(novo_ptr + b->tamanho_conteudo, 0, offset - b->tamanho_conteudo);
         b->conteudo = novo_ptr;
@@ -647,7 +617,7 @@ void executarCmds(FILE *comandos, Memoria *mem, int threads)
         }
         else if (strcmp(cmd, "DEFRAG") == 0)
         {
-            defrag(mem, mem->nBlocos, threads); /* [MUDANCA 11] estava comentado */
+            defrag(mem, mem->n_blocos, threads);
         }
         else if (strcmp(cmd, "REMOVE") == 0)
         {
@@ -706,7 +676,6 @@ int main(int argv, char **argc)
     printStats(mem);
 #endif
 
-    /* [MUDANCA 12] removidos os printStats, o defrag final nao pedido e o printf */
     salvarImg(sfile, mem);
 
     return 0;
