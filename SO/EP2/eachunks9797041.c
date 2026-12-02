@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
-#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -12,6 +11,8 @@
 #include <unistd.h>
 
 #define LINE_BUFFER 512
+#define MAX_THREADS 64
+#define MIN_PARALLEL_SCAN 16384
 
 typedef struct
 {
@@ -50,6 +51,18 @@ typedef struct
     BlocoLivre *inicio_livres;
 } Memoria;
 
+int resolver_threads(int threads)
+{
+    int n = threads;
+    if (n <= 0)
+        n = get_nprocs();
+    if (n < 1)
+        n = 1;
+    if (n > MAX_THREADS)
+        n = MAX_THREADS;
+    return n;
+}
+
 void inicializar_memoria(Memoria *m)
 {
     int max_blocos = (m->tamanho_mem / 4) + 16 + m->max_blocos;
@@ -71,7 +84,7 @@ int encontrar_menor_id_livre(Memoria *mem)
     return -1;
 }
 
-static int livre_vem_antes(BlocoLivre *a, BlocoLivre *b)
+int livre_vem_antes(BlocoLivre *a, BlocoLivre *b)
 {
     return a->tamanho < b->tamanho || (a->tamanho == b->tamanho && a->end < b->end);
 }
@@ -112,7 +125,7 @@ void inserir_bloco_livre_ordenado(Memoria *mem, BlocoLivre *novo)
     atual->prox = novo;
 }
 
-static void desligar_livre(Memoria *mem, BlocoLivre *l)
+void desligar_livre(Memoria *mem, BlocoLivre *l)
 {
     if (l->ant != NULL)
         l->ant->prox = l->prox;
@@ -122,7 +135,7 @@ static void desligar_livre(Memoria *mem, BlocoLivre *l)
         l->prox->ant = l->ant;
 }
 
-static int comparar_por_end(const void *a, const void *b)
+int comparar_por_end(const void *a, const void *b)
 {
     const Bloco *x = *(const Bloco **)a;
     const Bloco *y = *(const Bloco **)b;
@@ -133,15 +146,194 @@ static int comparar_por_end(const void *a, const void *b)
     return 0;
 }
 
-static Bloco **obter_blocos_ordenados(Memoria *mem, int *qtd)
+typedef struct
 {
-    Bloco **ord = (Bloco **)malloc(sizeof(Bloco *) * (mem->max_blocos));
+    Bloco **vec;
+    int inicio;
+    int fim;
+    Bloco **local;
+    int n;
+    int cap;
+} ColetaSortArgs;
+
+void *coleta_sort_thread(void *arg)
+{
+    ColetaSortArgs *a = (ColetaSortArgs *)arg;
+    Bloco **vec = a->vec;
+    int fim = a->fim;
     int n = 0;
-    for (int i = 0; i < mem->max_blocos; i++)
-        if (mem->vec_blocos[i] != NULL)
-            ord[n++] = mem->vec_blocos[i];
-    qsort(ord, n, sizeof(Bloco *), comparar_por_end);
-    *qtd = n;
+    int cap = 0;
+    Bloco **buf = NULL;
+
+    for (int i = a->inicio; i < fim; i++)
+    {
+        Bloco *b = vec[i];
+        if (b != NULL)
+        {
+            if (n == cap)
+            {
+                int novo_cap = cap ? cap * 2 : 256;
+                Bloco **tmp = (Bloco **)realloc(buf, sizeof(Bloco *) * (size_t)novo_cap);
+                if (!tmp)
+                    break;
+                buf = tmp;
+                cap = novo_cap;
+            }
+            buf[n++] = b;
+        }
+    }
+
+    if (n > 1)
+        qsort(buf, (size_t)n, sizeof(Bloco *), comparar_por_end);
+
+    a->local = buf;
+    a->n = n;
+    a->cap = cap;
+    return NULL;
+}
+
+void merge_runs(Bloco **src, int s0, int s1, int s2, Bloco **dst)
+{
+    int i = s0, j = s1, k = s0;
+    while (i < s1 && j < s2)
+        dst[k++] = (src[i]->end <= src[j]->end) ? src[i++] : src[j++];
+    while (i < s1)
+        dst[k++] = src[i++];
+    while (j < s2)
+        dst[k++] = src[j++];
+}
+
+Bloco **obter_blocos_ordenados(Memoria *mem, int *qtd, int threads)
+{
+    int total_slots = mem->max_blocos;
+    if (total_slots <= 0)
+    {
+        *qtd = 0;
+        return NULL;
+    }
+
+    int T = resolver_threads(threads);
+    if (total_slots < MIN_PARALLEL_SCAN)
+        T = 1;
+    if (T > total_slots)
+        T = total_slots;
+
+    ColetaSortArgs args[MAX_THREADS];
+    pthread_t th[MAX_THREADS];
+    char criada[MAX_THREADS];
+
+    for (int t = 0; t < T; t++)
+    {
+        args[t].vec = mem->vec_blocos;
+        args[t].inicio = (int)(((int64_t)total_slots * t) / T);
+        args[t].fim = (int)(((int64_t)total_slots * (t + 1)) / T);
+        args[t].local = NULL;
+        args[t].n = 0;
+        args[t].cap = 0;
+        criada[t] = 0;
+    }
+
+    for (int t = 1; t < T; t++)
+    {
+        criada[t] = (pthread_create(&th[t], NULL, coleta_sort_thread, &args[t]) == 0);
+        if (!criada[t])
+            coleta_sort_thread(&args[t]);
+    }
+    coleta_sort_thread(&args[0]);
+    for (int t = 1; t < T; t++)
+        if (criada[t])
+            pthread_join(th[t], NULL);
+
+    int total_n = 0;
+    int non_empty = 0;
+    int last_non_empty = -1;
+    for (int t = 0; t < T; t++)
+    {
+        if (args[t].n > 0)
+        {
+            total_n += args[t].n;
+            non_empty++;
+            last_non_empty = t;
+        }
+        else
+        {
+            free(args[t].local);
+            args[t].local = NULL;
+        }
+    }
+
+    *qtd = total_n;
+    if (total_n == 0)
+        return NULL;
+
+    if (non_empty == 1)
+        return args[last_non_empty].local;
+
+    Bloco **ord = (Bloco **)malloc(sizeof(Bloco *) * (size_t)total_n);
+    if (!ord)
+    {
+        for (int t = 0; t < T; t++)
+            free(args[t].local);
+        *qtd = 0;
+        return NULL;
+    }
+
+    int bounds[MAX_THREADS + 1];
+    int runs = 0;
+    int pos = 0;
+    bounds[0] = 0;
+    for (int t = 0; t < T; t++)
+    {
+        if (args[t].n > 0)
+        {
+            memcpy(ord + pos, args[t].local, sizeof(Bloco *) * (size_t)args[t].n);
+            pos += args[t].n;
+            bounds[++runs] = pos;
+            free(args[t].local);
+            args[t].local = NULL;
+        }
+    }
+
+    Bloco **tmp = (Bloco **)malloc(sizeof(Bloco *) * (size_t)total_n);
+    if (!tmp)
+    {
+        qsort(ord, (size_t)total_n, sizeof(Bloco *), comparar_por_end);
+        return ord;
+    }
+
+    Bloco **src = ord;
+    Bloco **dst = tmp;
+    while (runs > 1)
+    {
+        int next_runs = 0;
+        int next_bounds[MAX_THREADS + 1];
+        next_bounds[0] = 0;
+
+        for (int r = 0; r < runs; r += 2)
+        {
+            if (r + 1 < runs)
+            {
+                merge_runs(src, bounds[r], bounds[r + 1], bounds[r + 2], dst);
+                next_bounds[++next_runs] = bounds[r + 2];
+            }
+            else
+            {
+                int s0 = bounds[r], s1 = bounds[r + 1];
+                memcpy(dst + s0, src + s0, sizeof(Bloco *) * (size_t)(s1 - s0));
+                next_bounds[++next_runs] = s1;
+            }
+        }
+
+        Bloco **sw = src;
+        src = dst;
+        dst = sw;
+        runs = next_runs;
+        memcpy(bounds, next_bounds, sizeof(int) * (size_t)(runs + 1));
+    }
+
+    if (src != ord)
+        memcpy(ord, src, sizeof(Bloco *) * (size_t)total_n);
+    free(tmp);
     return ord;
 }
 
@@ -166,19 +358,19 @@ void print_stats(Memoria *mem)
     }
 }
 
-void salvar_img(char *arq, Memoria *mem)
+void salvar_img(char *arq, Memoria *mem, int threads)
 {
     if (mem == NULL)
         return;
 
     int count = 0;
-    Bloco **ord = obter_blocos_ordenados(mem, &count);
+    Bloco **ord = obter_blocos_ordenados(mem, &count, threads);
 
     size_t tamanho_arquivo = sizeof(uint32_t);
     for (int i = 0; i < count; i++)
     {
         Bloco *b = ord[i];
-        while (b->tamanho_conteudo > 0 && b->conteudo[b->tamanho_conteudo - 1] == 0)
+        while (b->tamanho_conteudo > 0 && b->conteudo != NULL && b->conteudo[b->tamanho_conteudo - 1] == 0)
             b->tamanho_conteudo--;
         tamanho_arquivo += sizeof(Header) + b->tamanho_conteudo;
     }
@@ -190,7 +382,7 @@ void salvar_img(char *arq, Memoria *mem)
         free(ord);
         return;
     }
-    if (ftruncate(fd, tamanho_arquivo) == -1)
+    if (ftruncate(fd, (off_t)tamanho_arquivo) == -1)
     {
         perror("Erro na alocação");
         close(fd);
@@ -220,11 +412,8 @@ void salvar_img(char *arq, Memoria *mem)
 
         memcpy(data + offset, &h, sizeof(Header));
         if (b->conteudo != NULL && b->tamanho_conteudo > 0)
-        {
             memcpy(data + offset + sizeof(Header), b->conteudo, b->tamanho_conteudo);
-        }
-
-        offset += b->tamanho_conteudo + sizeof(Header);
+        offset += sizeof(Header) + b->tamanho_conteudo;
     }
 
     munmap(data, tamanho_arquivo);
@@ -232,66 +421,9 @@ void salvar_img(char *arq, Memoria *mem)
     free(ord);
 }
 
-typedef struct
-{
-    Bloco **bl;
-    uint8_t **src;
-    int inicio;
-    int fim;
-} CopiaArgs;
-
-void *copia_thread(void *arg)
-{
-    CopiaArgs *a = (CopiaArgs *)arg;
-    for (int i = a->inicio; i < a->fim; i++)
-    {
-        if (a->bl[i]->tamanho_conteudo > 0)
-            memcpy(a->bl[i]->conteudo, a->src[i], a->bl[i]->tamanho_conteudo);
-    }
-    return NULL;
-}
-
-void copiar_paralelo(Bloco **bl, uint8_t **src, int n, int threads)
-{
-    int num_threads = threads;
-    if (num_threads <= 0)
-    {
-        num_threads = get_nprocs();
-        if (num_threads < 1)
-            num_threads = 1;
-        int util = n / 4096;
-        if (util < 1)
-            util = 1;
-        if (num_threads > util)
-            num_threads = util;
-    }
-
-    pthread_t *th = (pthread_t *)malloc(sizeof(pthread_t) * num_threads);
-    CopiaArgs *args = (CopiaArgs *)malloc(sizeof(CopiaArgs) * num_threads);
-    char *criada = (char *)calloc(num_threads, 1);
-
-    for (int t = 0; t < num_threads; t++)
-    {
-        args[t].bl = bl;
-        args[t].src = src;
-        args[t].inicio = (int)(((int64_t)n * t) / num_threads);
-        args[t].fim = (int)(((int64_t)n * (t + 1)) / num_threads);
-        criada[t] = (pthread_create(&th[t], NULL, copia_thread, &args[t]) == 0);
-        if (!criada[t])
-            copia_thread(&args[t]);
-    }
-    for (int t = 0; t < num_threads; t++)
-        if (criada[t])
-            pthread_join(th[t], NULL);
-
-    free(th);
-    free(args);
-    free(criada);
-}
-
 void carregar_img(char *arq, Memoria *mem, int threads)
 {
-
+    (void)threads;
     int fd = open(arq, O_RDONLY);
     if (fd == -1)
     {
@@ -300,9 +432,21 @@ void carregar_img(char *arq, Memoria *mem, int threads)
     }
     struct stat sb;
     fstat(fd, &sb);
-    size_t tamanho_arquivo = sb.st_size;
+    size_t tamanho_arquivo = (size_t)sb.st_size;
+    if (tamanho_arquivo < sizeof(uint32_t))
+    {
+        close(fd);
+        exit(1);
+    }
     uint8_t *data = mmap(NULL, tamanho_arquivo, PROT_READ, MAP_PRIVATE, fd, 0);
-    memcpy(&mem->tamanho_mem, data, 4);
+    if (data == MAP_FAILED)
+    {
+        perror("Erro no mmap de leitura");
+        close(fd);
+        exit(1);
+    }
+    madvise(data, tamanho_arquivo, MADV_WILLNEED);
+    memcpy(&mem->tamanho_mem, data, sizeof(uint32_t));
 
     uint32_t maior_id = 0;
     for (size_t o = sizeof(uint32_t); o + sizeof(Header) <= tamanho_arquivo;)
@@ -317,14 +461,11 @@ void carregar_img(char *arq, Memoria *mem, int threads)
     }
     mem->max_blocos = (int)maior_id;
     inicializar_memoria(mem);
-    Bloco **bl = (Bloco **)malloc(sizeof(Bloco *) * mem->max_blocos);
-    uint8_t **src = (uint8_t **)malloc(sizeof(uint8_t *) * mem->max_blocos);
-    int n_copias = 0;
     size_t offset = sizeof(uint32_t);
 
     uint32_t endereco_esperado = 0;
 
-    while (offset < tamanho_arquivo)
+    while (offset + sizeof(Header) <= tamanho_arquivo)
     {
         Header hdr;
         memcpy(&hdr, data + offset, sizeof(Header));
@@ -346,18 +487,21 @@ void carregar_img(char *arq, Memoria *mem, int threads)
             inserir_bloco_livre_ordenado(mem, livre);
         }
 
-        Bloco *b = malloc(sizeof(Bloco));
+        Bloco *b = (Bloco *)malloc(sizeof(Bloco));
         b->end = h->end;
         b->id = h->id;
         b->tamanho_total = h->tamanho_total;
         b->tamanho_conteudo = h->tamanho_conteudo;
-        b->conteudo = malloc(b->tamanho_conteudo);
+        b->conteudo = NULL;
+        if (b->tamanho_conteudo > 0)
+        {
+            b->conteudo = (uint8_t *)malloc(b->tamanho_conteudo);
+            if (b->conteudo)
+                memcpy(b->conteudo, data + offset + sizeof(Header), b->tamanho_conteudo);
+        }
 
         mem->vec_blocos[b->id] = b;
 
-        bl[n_copias] = b;
-        src[n_copias] = data + offset + sizeof(Header);
-        n_copias++;
         mem->mem_livre -= b->tamanho_total;
         endereco_esperado = h->end + h->tamanho_total;
         offset += sizeof(Header) + h->tamanho_conteudo;
@@ -377,10 +521,6 @@ void carregar_img(char *arq, Memoria *mem, int threads)
         inserir_bloco_livre_ordenado(mem, livre_final);
     }
 
-    copiar_paralelo(bl, src, n_copias, threads);
-    free(bl);
-    free(src);
-
     munmap(data, tamanho_arquivo);
     close(fd);
 }
@@ -388,12 +528,16 @@ void carregar_img(char *arq, Memoria *mem, int threads)
 Memoria *defrag(Memoria *mem, int n_blocos, int num_threads)
 {
     (void)n_blocos;
-    (void)num_threads;
     if (mem == NULL)
         return mem;
 
+    // checa se já ta desfragmentado
+    BlocoLivre *l = mem->inicio_livres;
+    if (l == NULL || (l->prox == NULL && l->end == mem->tamanho_mem - l->tamanho))
+        return mem;
+
     int n = 0;
-    Bloco **ord = obter_blocos_ordenados(mem, &n);
+    Bloco **ord = obter_blocos_ordenados(mem, &n, num_threads);
     uint32_t pos = 0;
     for (int i = 0; i < n; i++)
     {
@@ -423,7 +567,7 @@ Memoria *defrag(Memoria *mem, int n_blocos, int num_threads)
     return mem;
 }
 
-static BlocoLivre *buscar_livre(Memoria *mem, uint32_t tam)
+BlocoLivre *buscar_livre(Memoria *mem, uint32_t tam)
 {
     BlocoLivre *b = mem->inicio_livres;
     while (b != NULL && b->tamanho < tam)
@@ -676,7 +820,7 @@ int main(int argv, char **argc)
     print_stats(mem);
 #endif
 
-    salvar_img(sfile, mem);
+    salvar_img(sfile, mem, threads);
 
     return 0;
 }
