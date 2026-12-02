@@ -22,7 +22,7 @@ typedef struct
 
 } Header;
 
-typedef struct s
+typedef struct Bloco
 {
     uint32_t end;
     uint32_t id;
@@ -50,7 +50,7 @@ typedef struct
     BlocoLivre *inicio_livres;
 } Memoria;
 
-void inicializarMemoria(Memoria *m)
+void inicializar_memoria(Memoria *m)
 {
     int max_blocos = (m->tamanho_mem / 4) + 16 + m->max_blocos;
     m->max_blocos = max_blocos;
@@ -122,7 +122,7 @@ static void desligar_livre(Memoria *mem, BlocoLivre *l)
         l->prox->ant = l->ant;
 }
 
-static int compararPorEnd(const void *a, const void *b)
+static int comparar_por_end(const void *a, const void *b)
 {
     const Bloco *x = *(const Bloco **)a;
     const Bloco *y = *(const Bloco **)b;
@@ -133,19 +133,19 @@ static int compararPorEnd(const void *a, const void *b)
     return 0;
 }
 
-static Bloco **obterBlocosOrdenados(Memoria *mem, int *qtd)
+static Bloco **obter_blocos_ordenados(Memoria *mem, int *qtd)
 {
     Bloco **ord = (Bloco **)malloc(sizeof(Bloco *) * (mem->max_blocos));
     int n = 0;
     for (int i = 0; i < mem->max_blocos; i++)
         if (mem->vec_blocos[i] != NULL)
             ord[n++] = mem->vec_blocos[i];
-    qsort(ord, n, sizeof(Bloco *), compararPorEnd);
+    qsort(ord, n, sizeof(Bloco *), comparar_por_end);
     *qtd = n;
     return ord;
 }
 
-void printStats(Memoria *mem)
+void print_stats(Memoria *mem)
 {
     printf("total:%u, memlivre:%u\n", mem->tamanho_mem, mem->mem_livre);
     for (int i = 0; i < mem->max_blocos; i++)
@@ -166,13 +166,13 @@ void printStats(Memoria *mem)
     }
 }
 
-void salvarImg(char *arq, Memoria *mem)
+void salvar_img(char *arq, Memoria *mem)
 {
     if (mem == NULL)
         return;
 
     int count = 0;
-    Bloco **ord = obterBlocosOrdenados(mem, &count);
+    Bloco **ord = obter_blocos_ordenados(mem, &count);
 
     size_t tamanho_arquivo = sizeof(uint32_t);
     for (int i = 0; i < count; i++)
@@ -289,7 +289,7 @@ void copiar_paralelo(Bloco **bl, uint8_t **src, int n, int threads)
     free(criada);
 }
 
-void carregarImg(char *arq, Memoria *mem, int threads)
+void carregar_img(char *arq, Memoria *mem, int threads)
 {
 
     int fd = open(arq, O_RDONLY);
@@ -316,7 +316,7 @@ void carregarImg(char *arq, Memoria *mem, int threads)
         o += sizeof(Header) + hh.tamanho_conteudo;
     }
     mem->max_blocos = (int)maior_id;
-    inicializarMemoria(mem);
+    inicializar_memoria(mem);
     Bloco **bl = (Bloco **)malloc(sizeof(Bloco *) * mem->max_blocos);
     uint8_t **src = (uint8_t **)malloc(sizeof(uint8_t *) * mem->max_blocos);
     int n_copias = 0;
@@ -393,7 +393,7 @@ Memoria *defrag(Memoria *mem, int n_blocos, int num_threads)
         return mem;
 
     int n = 0;
-    Bloco **ord = obterBlocosOrdenados(mem, &n);
+    Bloco **ord = obter_blocos_ordenados(mem, &n);
     uint32_t pos = 0;
     for (int i = 0; i < n; i++)
     {
@@ -431,7 +431,7 @@ static BlocoLivre *buscar_livre(Memoria *mem, uint32_t tam)
     return b;
 }
 
-void insertDump(char *arq, Memoria *mem, int threads)
+void insert_dump(char *arq, Memoria *mem, int threads)
 {
     int fd = open(arq, O_RDONLY);
     if (fd == -1)
@@ -522,7 +522,7 @@ void insertDump(char *arq, Memoria *mem, int threads)
     }
 }
 
-int removeBloco(int id, Memoria *mem)
+int remove_bloco(int id, Memoria *mem)
 {
     if (id <= 0 || id >= mem->max_blocos)
         return 0;
@@ -570,7 +570,7 @@ int removeBloco(int id, Memoria *mem)
     return 0;
 }
 
-void execInput(int id, unsigned int offset, char *text, Memoria *mem)
+void exec_input(int id, unsigned int offset, char *text, Memoria *mem)
 {
     if (!text || id <= 0 || id >= mem->max_blocos || !mem->vec_blocos[id])
     {
@@ -597,7 +597,7 @@ void execInput(int id, unsigned int offset, char *text, Memoria *mem)
     memcpy(b->conteudo + offset, text, len);
 }
 
-void executarCmds(FILE *comandos, Memoria *mem, int threads)
+void executar_cmds(FILE *comandos, Memoria *mem, int threads)
 {
     char line[LINE_BUFFER];
     while (fgets(line, LINE_BUFFER, comandos) != NULL)
@@ -612,7 +612,7 @@ void executarCmds(FILE *comandos, Memoria *mem, int threads)
             char filename[256];
             if (sscanf(line, "INSERT %255s", filename) == 1)
             {
-                insertDump(filename, mem, threads);
+                insert_dump(filename, mem, threads);
             }
         }
         else if (strcmp(cmd, "DEFRAG") == 0)
@@ -624,7 +624,7 @@ void executarCmds(FILE *comandos, Memoria *mem, int threads)
             int id;
             if (sscanf(line, "REMOVE %d", &id) == 1)
             {
-                removeBloco(id, mem);
+                remove_bloco(id, mem);
             }
         }
         else if (strcmp(cmd, "INPUT") == 0)
@@ -638,7 +638,7 @@ void executarCmds(FILE *comandos, Memoria *mem, int threads)
                 if (*texto == ' ')
                     texto++;
                 texto[strcspn(texto, "\r\n")] = '\0';
-                execInput(id, hex_val, texto, mem);
+                exec_input(id, hex_val, texto, mem);
             }
         }
     }
@@ -658,7 +658,7 @@ int main(int argv, char **argc)
     int threads = atoi(argc[4]);
     Memoria *mem = (Memoria *)malloc(sizeof(Memoria));
 
-    carregarImg(ifile, mem, threads);
+    carregar_img(ifile, mem, threads);
 
     FILE *comandos = fopen(cfile, "r");
     if (!comandos)
@@ -667,16 +667,16 @@ int main(int argv, char **argc)
         return 1;
     }
 #ifdef DEBUG
-    printStats(mem);
+    print_stats(mem);
     printf("\n ---------------- depois dos comandos ---------------- \n");
 #endif
-    executarCmds(comandos, mem, threads);
+    executar_cmds(comandos, mem, threads);
     fclose(comandos);
 #ifdef DEBUG
-    printStats(mem);
+    print_stats(mem);
 #endif
 
-    salvarImg(sfile, mem);
+    salvar_img(sfile, mem);
 
     return 0;
 }
